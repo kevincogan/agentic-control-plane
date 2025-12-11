@@ -1,6 +1,6 @@
 import json
 import os
-from typing import Literal
+from typing import Literal, Optional
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
@@ -40,6 +40,15 @@ class Settings(BaseSettings):
     SERVICE_PORT: int = Field(
         os.getenv("SERVICE_PORT", 8000),
         description="Port on which the service will run.",
+    )
+    # OpenTelemetry configuration
+    OTEL_EXPORTER_OTLP_ENDPOINT: Optional[str] = Field(
+        os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        description="OpenTelemetry OTLP exporter endpoint (e.g., http://phoenix:4317)",
+    )
+    OTEL_SERVICE_NAME: str = Field(
+        os.getenv("OTEL_SERVICE_NAME", "k8s-debug-agent"),
+        description="Service name for OpenTelemetry",
     )
 
     class Config:

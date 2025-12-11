@@ -26,6 +26,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from k8s_debug_agent.config import Settings, settings
 from k8s_debug_agent.event import Event
 from k8s_debug_agent.main import K8sDebugAgent
+from k8s_debug_agent.telemetry import init_telemetry, trace_agent_step
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -168,6 +169,13 @@ class KubernetesDebugExecutor(AgentExecutor):
 
 def run():
     """Runs the A2A Agent application."""
+    
+    # Initialize OpenTelemetry
+    init_telemetry(
+        service_name=settings.OTEL_SERVICE_NAME,
+        service_version="1.0.0",
+    )
+    logger.info("Telemetry initialized")
 
     agent_card = get_agent_card(host="0.0.0.0", port=settings.SERVICE_PORT)
 

@@ -10,9 +10,17 @@ import os
 import logging
 import sys
 from typing import Optional
+from contextlib import contextmanager
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 from fastmcp import FastMCP
+
+# OpenTelemetry imports
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.semconv.resource import ResourceAttributes
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -20,6 +28,60 @@ logging.basicConfig(
     stream=sys.stdout,
     format="%(levelname)s: %(message)s",
 )
+
+
+def init_telemetry(service_name: str = "k8s-readonly-server", service_version: str = "0.1.0"):
+    """Initialize OpenTelemetry with OTLP exporter."""
+    otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    
+    if not otlp_endpoint:
+        logger.info("OTEL_EXPORTER_OTLP_ENDPOINT not set, telemetry disabled")
+        return trace.get_tracer(service_name)
+    
+    logger.info(f"Initializing OpenTelemetry with endpoint: {otlp_endpoint}")
+    
+    resource = Resource.create({
+        ResourceAttributes.SERVICE_NAME: service_name,
+        ResourceAttributes.SERVICE_VERSION: service_version,
+        "deployment.environment": os.getenv("DEPLOYMENT_ENV", "development"),
+    })
+    
+    provider = TracerProvider(resource=resource)
+    
+    try:
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+        exporter = OTLPSpanExporter(endpoint=otlp_endpoint, insecure=True)
+        provider.add_span_processor(BatchSpanProcessor(exporter))
+        logger.info(f"OTLP exporter configured for {otlp_endpoint}")
+    except Exception as e:
+        logger.warning(f"Failed to configure OTLP exporter: {e}")
+    
+    trace.set_tracer_provider(provider)
+    return trace.get_tracer(service_name, service_version)
+
+
+# Initialize tracer
+_tracer = None
+
+
+def get_tracer():
+    global _tracer
+    if _tracer is None:
+        _tracer = init_telemetry()
+    return _tracer
+
+
+@contextmanager
+def trace_k8s_operation(operation: str, namespace: str):
+    """Context manager for tracing Kubernetes operations."""
+    tracer = get_tracer()
+    with tracer.start_as_current_span(
+        f"k8s.{operation}",
+        kind=trace.SpanKind.CLIENT,
+    ) as span:
+        span.set_attribute("k8s.operation", operation)
+        span.set_attribute("k8s.namespace", namespace)
+        yield span
 # Initialize Kubernetes client
 try:
     config.load_incluster_config()
@@ -58,43 +120,48 @@ def get_pods(namespace: str, label_selector: Optional[str] = None) -> str:
     """
     validate_namespace(namespace)
 
-    try:
-        pods = v1.list_namespaced_pod(
-            namespace=namespace, label_selector=label_selector or ""
-        )
+    with trace_k8s_operation("list_pods", namespace) as span:
+        if label_selector:
+            span.set_attribute("k8s.label_selector", label_selector)
+        try:
+            pods = v1.list_namespaced_pod(
+                namespace=namespace, label_selector=label_selector or ""
+            )
 
-        pod_list = []
-        for pod in pods.items:
-            pod_info = {
-                "name": pod.metadata.name,
-                "namespace": pod.metadata.namespace,
-                "phase": pod.status.phase,
-                "node": pod.spec.node_name,
-                "containers": [],
-                "restart_count": 0,
-            }
+            pod_list = []
+            for pod in pods.items:
+                pod_info = {
+                    "name": pod.metadata.name,
+                    "namespace": pod.metadata.namespace,
+                    "phase": pod.status.phase,
+                    "node": pod.spec.node_name,
+                    "containers": [],
+                    "restart_count": 0,
+                }
 
-            # Container info
-            if pod.status.container_statuses:
-                for container_status in pod.status.container_statuses:
-                    pod_info["containers"].append(
-                        {
-                            "name": container_status.name,
-                            "ready": container_status.ready,
-                            "restart_count": container_status.restart_count,
-                            "state": str(container_status.state),
-                        }
-                    )
-                    pod_info["restart_count"] += container_status.restart_count
+                # Container info
+                if pod.status.container_statuses:
+                    for container_status in pod.status.container_statuses:
+                        pod_info["containers"].append(
+                            {
+                                "name": container_status.name,
+                                "ready": container_status.ready,
+                                "restart_count": container_status.restart_count,
+                                "state": str(container_status.state),
+                            }
+                        )
+                        pod_info["restart_count"] += container_status.restart_count
 
-            pod_list.append(pod_info)
+                pod_list.append(pod_info)
 
-        return f"Found {len(pod_list)} pod(s) in namespace '{namespace}':\n\n" + str(
-            pod_list
-        )
+            span.set_attribute("k8s.result_count", len(pod_list))
+            return f"Found {len(pod_list)} pod(s) in namespace '{namespace}':\n\n" + str(
+                pod_list
+            )
 
-    except ApiException as e:
-        raise Exception(f"Kubernetes API error: {e.reason}")
+        except ApiException as e:
+            span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
+            raise Exception(f"Kubernetes API error: {e.reason}")
 
 
 @mcp.tool()

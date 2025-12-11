@@ -22,6 +22,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from source_code_analyzer.config import Settings, settings
 from source_code_analyzer.event import Event
 from source_code_analyzer.main import SourceCodeAnalyzer
+from source_code_analyzer.telemetry import init_telemetry
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -145,6 +146,13 @@ class SourceAnalyzerExecutor(AgentExecutor):
 
 
 def run() -> None:
+    # Initialize OpenTelemetry
+    init_telemetry(
+        service_name=settings.OTEL_SERVICE_NAME,
+        service_version="0.1.0",
+    )
+    logger.info("Telemetry initialized")
+    
     card = get_agent_card(host="0.0.0.0", port=settings.SERVICE_PORT)
     handler = DefaultRequestHandler(
         agent_executor=SourceAnalyzerExecutor(),

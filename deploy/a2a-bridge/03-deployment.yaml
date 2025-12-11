@@ -24,6 +24,12 @@ spec:
             - name: http
               containerPort: 8000
               protocol: TCP
+          env:
+            # OpenTelemetry configuration for Phoenix integration
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://phoenix.observability.svc.cluster.local:4317"
+            - name: OTEL_SERVICE_NAME
+              value: "a2a-bridge"
           livenessProbe:
             httpGet:
               path: /health

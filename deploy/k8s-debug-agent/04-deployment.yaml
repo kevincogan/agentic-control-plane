@@ -60,6 +60,11 @@ spec:
               value: "http://k8s-readonly-server.kagenti-agents.svc.cluster.local:8080/mcp"
             - name: XDG_CACHE_HOME
               value: "/tmp/.cache"
+            # OpenTelemetry configuration for Phoenix integration
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://phoenix.observability.svc.cluster.local:4317"
+            - name: OTEL_SERVICE_NAME
+              value: "k8s-debug-agent"
           resources:
             limits:
               cpu: "1000m"

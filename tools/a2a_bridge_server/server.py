@@ -13,6 +13,7 @@ This server is intended to recieve a jwt token for authorization to the kubernet
 The server uses the JWT to call Kubernetes API, enforcing user-level RBAC.
 """
 
+import os
 from typing import Optional
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
@@ -20,6 +21,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
 from lib import discovery, a2a, auth
+from lib.telemetry import init_telemetry, instrument_starlette, trace_mcp_tool, trace_a2a_call
 
 
 # Create the MCP server
@@ -165,12 +167,19 @@ def main():
     from starlette.responses import PlainTextResponse
     from starlette.routing import Route
 
+    # Initialize OpenTelemetry
+    service_name = os.getenv("OTEL_SERVICE_NAME", "a2a-bridge")
+    init_telemetry(service_name=service_name, service_version="0.1.0")
+
     # Health check handler for Kubernetes probes
     async def health(_):
         return PlainTextResponse("OK")
 
     # Create HTTP app with custom middleware
     app = mcp.http_app(middleware=AUTH_MIDDLEWARE)
+
+    # Instrument Starlette for automatic HTTP tracing
+    instrument_starlette(app)
 
     # Add health check routes
     app.routes.append(Route("/health", health))

@@ -14,6 +14,7 @@ from a2a.types import (
     MessageSendParams,
 )
 from . import discovery
+from .telemetry import trace_a2a_call, record_error
 
 
 logger = logging.getLogger(__name__)
@@ -78,79 +79,83 @@ async def send_message_to_agent(
     Returns:
         JSON response from the agent
     """
-    async with httpx.AsyncClient(verify=False, timeout=120) as httpx_client:
-        # Fetch agent card from HTTP endpoint
-        resolver = A2ACardResolver(
-            httpx_client=httpx_client,
-            base_url=agent_url,
-        )
+    with trace_a2a_call("send_message", agent_url=agent_url) as span:
+        async with httpx.AsyncClient(verify=False, timeout=120) as httpx_client:
+            # Fetch agent card from HTTP endpoint
+            resolver = A2ACardResolver(
+                httpx_client=httpx_client,
+                base_url=agent_url,
+            )
 
-        final_agent_card_to_use: AgentCard | None = None
+            final_agent_card_to_use: AgentCard | None = None
 
-        try:
-            # Get the public agent card from HTTP
-            public_card = await resolver.get_agent_card()
-            final_agent_card_to_use = public_card
-
-            # Check if we need to override the URL with the CRD's authoritative URL
-            crd_url = _get_crd_url_for_agent(agent_url)
-            if crd_url and public_card.url != crd_url:
-                logger.info(f"Overriding agent card URL from '{public_card.url}' to '{crd_url}' (from CRD)")
-                # Create a new card with the corrected URL
-                card_dict = public_card.model_dump()
-                card_dict["url"] = crd_url
-                final_agent_card_to_use = AgentCard(**card_dict)
-        except Exception as e:
-            raise Exception(f"Failed to fetch agent card from {agent_url}: {e}")
-
-        # If auth token provided and extended card requested, try to get it from HTTP
-        if (
-            auth_token
-            and use_extended_card
-            and final_agent_card_to_use
-            and final_agent_card_to_use.supports_authenticated_extended_card
-        ):
             try:
-                auth_headers_dict = {"Authorization": f"Bearer {auth_token}"}
-                extended_card = await resolver.get_agent_card(
-                    relative_card_path=EXTENDED_AGENT_CARD_PATH,
-                    http_kwargs={"headers": auth_headers_dict},
-                )
-                # Also override URL for extended card
+                # Get the public agent card from HTTP
+                public_card = await resolver.get_agent_card()
+                final_agent_card_to_use = public_card
+                span.set_attribute("a2a.agent.name", public_card.name)
+
+                # Check if we need to override the URL with the CRD's authoritative URL
                 crd_url = _get_crd_url_for_agent(agent_url)
-                if crd_url and extended_card.url != crd_url:
-                    logger.info(f"Overriding extended card URL from '{extended_card.url}' to '{crd_url}' (from CRD)")
-                    card_dict = extended_card.model_dump()
+                if crd_url and public_card.url != crd_url:
+                    logger.info(f"Overriding agent card URL from '{public_card.url}' to '{crd_url}' (from CRD)")
+                    # Create a new card with the corrected URL
+                    card_dict = public_card.model_dump()
                     card_dict["url"] = crd_url
                     final_agent_card_to_use = AgentCard(**card_dict)
-                else:
-                    final_agent_card_to_use = extended_card
-            except Exception:
-                # Fall back to public card if extended card fails
-                pass
+            except Exception as e:
+                record_error(span, e)
+                raise Exception(f"Failed to fetch agent card from {agent_url}: {e}")
 
-        # Initialize client and send message
-        client = A2AClient(
-            httpx_client=httpx_client, agent_card=final_agent_card_to_use
-        )
+            # If auth token provided and extended card requested, try to get it from HTTP
+            if (
+                auth_token
+                and use_extended_card
+                and final_agent_card_to_use
+                and final_agent_card_to_use.supports_authenticated_extended_card
+            ):
+                try:
+                    auth_headers_dict = {"Authorization": f"Bearer {auth_token}"}
+                    extended_card = await resolver.get_agent_card(
+                        relative_card_path=EXTENDED_AGENT_CARD_PATH,
+                        http_kwargs={"headers": auth_headers_dict},
+                    )
+                    # Also override URL for extended card
+                    crd_url = _get_crd_url_for_agent(agent_url)
+                    if crd_url and extended_card.url != crd_url:
+                        logger.info(f"Overriding extended card URL from '{extended_card.url}' to '{crd_url}' (from CRD)")
+                        card_dict = extended_card.model_dump()
+                        card_dict["url"] = crd_url
+                        final_agent_card_to_use = AgentCard(**card_dict)
+                    else:
+                        final_agent_card_to_use = extended_card
+                except Exception:
+                    # Fall back to public card if extended card fails
+                    pass
 
-        send_message_payload = {
-            "message": {
-                "role": "user",
-                "parts": [{"kind": "text", "text": message}],
-                "messageId": uuid4().hex,
-            },
-        }
+            # Initialize client and send message
+            client = A2AClient(
+                httpx_client=httpx_client, agent_card=final_agent_card_to_use
+            )
 
-        request = SendMessageRequest(
-            id=str(uuid4()), params=MessageSendParams(**send_message_payload)
-        )
+            send_message_payload = {
+                "message": {
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": message}],
+                    "messageId": uuid4().hex,
+                },
+            }
 
-        try:
-            response = await client.send_message(request)
-            return f"Response from {agent_url}:\n\n{response.model_dump_json(indent=2, exclude_none=True)}"
-        except Exception as e:
-            raise Exception(f"Failed to send message to agent: {e}")
+            request = SendMessageRequest(
+                id=str(uuid4()), params=MessageSendParams(**send_message_payload)
+            )
+
+            try:
+                response = await client.send_message(request)
+                return f"Response from {agent_url}:\n\n{response.model_dump_json(indent=2, exclude_none=True)}"
+            except Exception as e:
+                record_error(span, e)
+                raise Exception(f"Failed to send message to agent: {e}")
 
 
 async def send_streaming_message_to_agent(

@@ -9,9 +9,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy server code
 COPY server.py .
 
-# Run as non-root user
+# Run as non-root user (use numeric UID for Kubernetes compatibility)
 RUN useradd -m -u 1000 mcp && chown -R mcp:mcp /app
-USER mcp
+USER 1000
 
 EXPOSE 8080
 

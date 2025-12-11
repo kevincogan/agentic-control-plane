@@ -2,6 +2,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, List
+from uuid import uuid4
 
 from autogen.mcp.mcp_client import Toolkit
 
@@ -9,6 +10,16 @@ from k8s_debug_agent.agents import Agents
 from k8s_debug_agent.config import Settings
 from k8s_debug_agent.event import Event, LoggingEvent
 from k8s_debug_agent.prompts import STEP_CRITIC_PROMPT
+from k8s_debug_agent.telemetry import (
+    init_telemetry,
+    trace_agent_step,
+    trace_llm_call,
+    record_llm_response,
+    record_input,
+    record_output,
+    record_metadata,
+    record_error,
+)
 
 
 class AgentWorkflowError(Exception):
@@ -39,82 +50,109 @@ class K8sDebugAgent:
         self.eventer = eventer or LoggingEvent(self.logger)
         self.context = PlanContext()
         self.config = Settings()
+        self.task_id = str(uuid4())
+        
+        # Initialize telemetry
+        init_telemetry(
+            service_name=self.config.OTEL_SERVICE_NAME,
+            service_version="0.1.0",
+        )
 
     async def execute(self, body: str):
-        try:
-            # Parse instructions from user
-            self.context.goal = self._extract_user_input(body)
+        with trace_agent_step("workflow", task_id=self.task_id) as workflow_span:
+            try:
+                # Parse instructions from user
+                self.context.goal = self._extract_user_input(body)
+                workflow_span.set_attribute("agent.goal", self.context.goal[:500])
+                
+                # Record the user's goal as input for Phoenix UI
+                record_input(workflow_span, self.context.goal)
 
-            # Create an initial plan with the instructions
-            self.context.plan_dict = await self._generate_plan(self.context.goal)
+                # Create an initial plan with the instructions
+                self.context.plan_dict = await self._generate_plan(self.context.goal)
 
-            if not isinstance(self.context.plan_dict, dict):
-                raise AgentWorkflowError(
-                    "Plan generation failed: planner response was not a JSON object."
-                )
+                if not isinstance(self.context.plan_dict, dict):
+                    raise AgentWorkflowError(
+                        "Plan generation failed: planner response was not a JSON object."
+                    )
 
-            steps = self.context.plan_dict.get("steps")
-            if not isinstance(steps, list) or not steps:
-                raise AgentWorkflowError(
-                    "Plan generation failed: no steps were provided."
-                )
+                steps = self.context.plan_dict.get("steps")
+                if not isinstance(steps, list) or not steps:
+                    raise AgentWorkflowError(
+                        "Plan generation failed: no steps were provided."
+                    )
 
-            # Step through plan
-            for self.context.step_index in range(self.config.MAX_PLAN_STEPS):
-                # If this is the first step, just take first step already prescribed in plan
-                if self.context.step_index == 0:
-                    instructions = steps[0]
-                    if not isinstance(instructions, str):
-                        raise AgentWorkflowError(
-                            "Plan generation returned a non-string step instruction."
-                        )
-                else:
-                    # First call the step critic to check if the previous step was successful
-                    await self.determine_last_step_success()
-
-                    # Now call the goal critic to check if we met our goal yet
-                    goal_reflection_message = await self.determine_goal_success()
-                    if goal_reflection_message["decision"]:
-                        # We've accomplished the goal, exit loop.
-                        break
-
-                    # Goal not met yet; grab next instruction
-                    next_instruction = await self._determine_next_instruction()
-                    if (
-                        not isinstance(next_instruction, dict)
-                        or "step_instruction" not in next_instruction
+                # Step through plan
+                for self.context.step_index in range(self.config.MAX_PLAN_STEPS):
+                    with trace_agent_step(
+                        "step_execution",
+                        step_index=self.context.step_index,
+                        task_id=self.task_id,
                     ):
-                        raise AgentWorkflowError(
-                            "Reflection assistant returned an invalid next step."
-                        )
-                    instructions = next_instruction["step_instruction"]
-                    if not isinstance(instructions, str):
-                        raise AgentWorkflowError(
-                            "Reflection assistant returned a non-string step instruction."
-                        )
+                        # If this is the first step, just take first step already prescribed in plan
+                        if self.context.step_index == 0:
+                            instructions = steps[0]
+                            if not isinstance(instructions, str):
+                                raise AgentWorkflowError(
+                                    "Plan generation returned a non-string step instruction."
+                                )
+                        else:
+                            # First call the step critic to check if the previous step was successful
+                            await self.determine_last_step_success()
 
-                # Now that we have determined the next step to take, execute it
-                self.context.last_output = await self.execute_instructions(instructions)
+                            # Now call the goal critic to check if we met our goal yet
+                            goal_reflection_message = await self.determine_goal_success()
+                            if goal_reflection_message["decision"]:
+                                # We've accomplished the goal, exit loop.
+                                break
 
-                # The previous instruction and its output will be recorded for the next iteration to inspect before determining the next step of the plan
-                self.context.last_step = instructions
+                            # Goal not met yet; grab next instruction
+                            next_instruction = await self._determine_next_instruction()
+                            if (
+                                not isinstance(next_instruction, dict)
+                                or "step_instruction" not in next_instruction
+                            ):
+                                raise AgentWorkflowError(
+                                    "Reflection assistant returned an invalid next step."
+                                )
+                            instructions = next_instruction["step_instruction"]
+                            if not isinstance(instructions, str):
+                                raise AgentWorkflowError(
+                                    "Reflection assistant returned a non-string step instruction."
+                                )
 
-            # Create final report
-            await self.eventer.emit_event(message="Summing up findings...")
-            # Now that we've gathered all the information we need, we will summarize it to directly answer the original prompt
-            final_prompt = f"User's query: {self.context.goal}. Information Gathered: {self.context.answer_output}"
-            final_response = await self._invoke_agent(
-                description="Report generation",
-                recipient=self.agents.report_generator,
-                message=final_prompt,
-                max_turns=1,
-            )
-            return self._extract_text_response(final_response, "Report generation")
+                        # Now that we have determined the next step to take, execute it
+                        self.context.last_output = await self.execute_instructions(instructions)
 
-        except AgentWorkflowError as exc:
-            error_message = str(exc)
-            await self.eventer.emit_event(error_message, final=True)
-            return error_message
+                        # The previous instruction and its output will be recorded for the next iteration to inspect before determining the next step of the plan
+                        self.context.last_step = instructions
+
+                # Create final report
+                await self.eventer.emit_event(message="Summing up findings...")
+                # Now that we've gathered all the information we need, we will summarize it to directly answer the original prompt
+                final_prompt = f"User's query: {self.context.goal}. Information Gathered: {self.context.answer_output}"
+                final_response = await self._invoke_agent(
+                    description="Report generation",
+                    recipient=self.agents.report_generator,
+                    message=final_prompt,
+                    max_turns=1,
+                )
+                final_text = self._extract_text_response(final_response, "Report generation")
+                
+                # Record the final output for Phoenix UI
+                record_output(workflow_span, final_text)
+                record_metadata(workflow_span, {
+                    "steps_taken": len(self.context.steps_taken),
+                    "task_id": self.task_id,
+                })
+                
+                return final_text
+
+            except AgentWorkflowError as exc:
+                error_message = str(exc)
+                record_error(workflow_span, exc)
+                await self.eventer.emit_event(error_message, final=True)
+                return error_message
 
     def _extract_user_input(self, body):
         content = body[-1]["content"]
@@ -140,15 +178,38 @@ class K8sDebugAgent:
         max_turns: int | None = None,
         **kwargs,
     ):
-        try:
-            return await self.agents.user_proxy.a_initiate_chat(
-                recipient=recipient,
-                message=message,
-                max_turns=max_turns,
-                **kwargs,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise AgentWorkflowError(f"{description} failed: {exc}") from exc
+        with trace_llm_call(
+            operation="chat",
+            model=self.config.TASK_MODEL_ID,
+            temperature=self.config.MODEL_TEMPERATURE,
+            agent_name=recipient.name if hasattr(recipient, 'name') else description,
+        ) as span:
+            span.set_attribute("agent.operation", description)
+            
+            # Record the input message for Phoenix UI
+            record_input(span, message)
+            
+            # Record metadata about this invocation
+            record_metadata(span, {
+                "operation": description,
+                "agent": recipient.name if hasattr(recipient, 'name') else description,
+                "task_id": self.task_id,
+                "step_index": self.context.step_index,
+            })
+            
+            try:
+                result = await self.agents.user_proxy.a_initiate_chat(
+                    recipient=recipient,
+                    message=message,
+                    max_turns=max_turns,
+                    **kwargs,
+                )
+                # Record token usage, finish reason, and output from AutoGen response
+                record_llm_response(span, result, finish_reason="stop")
+                return result
+            except Exception as exc:  # noqa: BLE001
+                record_error(span, exc)
+                raise AgentWorkflowError(f"{description} failed: {exc}") from exc
 
     def _extract_text_response(self, response, description: str) -> str:
         chat_history = getattr(response, "chat_history", None)
